@@ -15,7 +15,7 @@ This file is the single source of truth for transition work. Update it after eve
   - [x] Add web Docker-image build coverage (local image build verified).
   - [x] Verify fork Actions run after push.
   - [x] **Follow-up:** run the agent API and worker containers as non-root (`DS-0002`).
-- [ ] **2. Brand and conversion**
+- [x] **2. Brand and conversion**
   - [x] Replace remaining user-facing DeepInterview branding and upstream clone links.
   - [x] Enable and configure fork Issues.
 - [ ] **3. Retention instrumentation**
@@ -28,14 +28,10 @@ This file is the single source of truth for transition work. Update it after eve
 
 ## Currently doing
 
-- **Item:** 2 — Brand and conversion
-- **Branch:** `transition/brand-conversion`
-- **Worktree:** `/home/keen/open_source/DeepInterview-worktrees/brand-conversion`
-- **Baseline:** main `3771b699b957c06eb7abde55823e7236add0fe2b`
-- **Ship lead:** Muse 1.3
-- **Implementer:** DeepSeek Flash
-- **Status:** Ready for UI review — CI, independent reviews, and browser QA are green
-- **Notes:** User-facing branding and fork links are updated. Internal identifiers, persisted keys, and upstream attribution are unchanged; the hero mock uses a neutral session label (no unowned fork domain). Fork Issues and private vulnerability reporting are enabled; Discussions is disabled, so community links route to Issues. The VI toggle now updates client hooks immediately via a shared locale-change event (server components still refresh).
+- **Item:** None — Item 2 merged
+- **Status:** Ready for the next work item
+- **Next:** 3 — Retention instrumentation
+- **Notes:** Brand/conversion landed on fork `main` through PR #9. No active ship.
 
 ## Done
 
@@ -60,6 +56,16 @@ This file is the single source of truth for transition work. Update it after eve
 - Checks: 264 passed, 1 skipped; UID 10001, API health + trace write, offline model load, worker CLI, and `uv run` startup all passed.
 - Review: correctness, security, and test/durability reviews found no remaining issue.
 - Notes: agent API and worker run as `appuser`; recursive chown layers removed; image sizes dropped to API 1.29GB and worker 3.46GB. Trivy reports 0 HIGH/CRITICAL findings, including misconfigs.
+
+### 2. Brand and conversion — merged
+
+- PR: https://github.com/KeentGG/OpenInterview/pull/9
+- Merge commit: `391b76a3788aef8432f9eacf1c17cefec28368bb`
+- Final reviewed head: `6f5c52c0ff474e6bcbe039a1a83114896c9b1202`
+- Final CI: https://github.com/KeentGG/OpenInterview/actions/runs/46170260923 — all four jobs passed.
+- Checks: 266 passed, 1 skipped; browser QA and independent correctness, security, and content reviews passed.
+- Approval: Keen approved landing on 2026-11-29.
+- Notes: Fork Issues and private vulnerability reporting are enabled. Discussions stays disabled; community links route to Issues. Client locale hooks now update immediately on VI/EN switches.
 
 ## Plan — Item 1 Trust/security (planning pass, no product code touched)
 
