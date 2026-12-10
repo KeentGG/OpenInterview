@@ -27,6 +27,10 @@ export const SessionViewSchema = z.object({
   // Present once post-interview scoring has run; the report reads it from here
   // (via the agent API) so no Supabase/auth is needed on the read path.
   scorecard: ScoreCardSchema.nullish(),
+  // Times the interview was resumed after ending. While a resumed leg is open
+  // (status "ready", count n > 0) it runs in LiveKit room `<id>-r<n>`.
+  // Defaulted so an older agent without the field still parses.
+  resume_count: z.number().int().nonnegative().default(0),
 });
 export type SessionView = z.infer<typeof SessionViewSchema>;
 
@@ -93,6 +97,7 @@ function fallbackView(
     prep_warnings: [],
     context: null,
     scorecard: null,
+    resume_count: 0,
   };
 }
 

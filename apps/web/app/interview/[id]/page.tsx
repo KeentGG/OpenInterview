@@ -7,6 +7,7 @@ import {
 import { getUser } from "@/lib/supabase/server";
 import { createInterviewToken } from "@/lib/livekit";
 import { getPersona } from "@/lib/personas";
+import { liveRoomFor } from "@/lib/resume";
 import { SessionViewSchema, type SessionView } from "@/lib/session";
 import { LiveRoom } from "@/components/interview/live-room";
 
@@ -106,12 +107,21 @@ export default async function InterviewPage({
       );
     }
 
-    const room = session.session_id;
+    // A first leg runs in the session's own room. A resumed leg (the agent
+    // reopened an ended interview) runs in a fresh `<id>-r<n>` room, since
+    // LiveKit dispatches the interviewer once per room; the dispatch metadata
+    // names the real session and flags the resume.
+    const { room, resume } = liveRoomFor(session);
     const minted = await createInterviewToken({
       room,
       identity,
       name,
-      metadata: { session_id: room },
+      metadata: { session_id: session.session_id },
+      // Overrides the default `session_id: room`, so the worker resolves the
+      // real session rather than the `-r<n>` room name.
+      dispatchMetadata: resume
+        ? { session_id: session.session_id, resume: true }
+        : undefined,
     });
     token = minted.token;
     url = minted.url;

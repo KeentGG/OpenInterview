@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from ..core.logging import get_logger
 from ..core.tracing import add_event, start_span, start_trace
+from ..live.resume import dedupe_answers
 from ..shared_models import LanguageReport, ScoreCard
 from .evaluator import evaluate
 from .language_coach import coach
@@ -224,6 +225,11 @@ async def _run_score_locked(req: ScoreRequest, deps: Deps) -> ScoreCard:
         # both an unknown session (nothing to write) and a prep-errored session
         # (don't overwrite its "error" status with "complete").
         return _missing_context_scorecard(req.session_id)
+
+    # A resumed interview is one interview: collapse each question's records
+    # from every leg to its best one, so nothing is scored (or counted by the
+    # language coach) twice.
+    ctx.answers = dedupe_answers(ctx.answers)
 
     # An answer only counts if it carries a non-empty transcript: the live
     # save_answer tool can record empty or unmatched answers that would pass a

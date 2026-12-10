@@ -10,6 +10,12 @@ Supabase configured its own in-memory repo is invisible to the API — answers
 would be lost and never scored. Writing through this endpoint lands the result
 in the store the API actually reads. (Like every route, it is session-id
 capability-guarded: ids are unguessable uuid4.)
+
+``POST /api/session/{id}/resume`` reopens an ENDED interview that still has
+unanswered questions and returns the fresh LiveKit room its next leg joins
+(``<id>-r<n>``). ``GET /api/session/{id}/resume-state`` is the worker's read of
+the saved context (cursor + answers) and transcript for that leg. Both are
+internal (the web server and the worker call them with the internal secret).
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.deps import build_deps
+from ..live.resume import ENDED_STATUSES, can_resume, resume_room_name
 from ..shared_models import InterviewContext
 from .auth import require_internal_secret
 from .views import SessionView
@@ -112,3 +119,73 @@ async def post_live_result(session_id: str, req: LiveResultRequest) -> dict:
     if req.status in _ALLOWED_LIVE_STATUSES:
         await deps.repo.update_status(session_id, req.status)
     return {"ok": True}
+
+
+class ResumeResponse(BaseModel):
+    """What the web needs to join a resumed leg."""
+
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    room: str
+    resume_count: int
+
+
+class ResumeState(BaseModel):
+    """What the worker needs to continue a resumed leg."""
+
+    model_config = ConfigDict(extra="forbid")
+    context: InterviewContext
+    transcript: list[dict] = Field(default_factory=list)
+
+
+@router.post(
+    "/api/session/{session_id}/resume",
+    response_model=ResumeResponse,
+    dependencies=[Depends(require_internal_secret)],
+)
+async def resume_session(session_id: str) -> ResumeResponse:
+    deps = build_deps()
+    view = await deps.repo.get_session_view(session_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail="Unknown session_id")
+    # Idempotent while a resumed leg is open: a second click (or a second tab)
+    # gets the same room instead of spawning a parallel leg on one session.
+    if view.status == "ready" and view.resume_count > 0:
+        return ResumeResponse(
+            session_id=session_id,
+            room=resume_room_name(session_id, view.resume_count),
+            resume_count=view.resume_count,
+        )
+    if view.status not in ENDED_STATUSES:
+        raise HTTPException(
+            status_code=409, detail=f"Session is {view.status}, not ended"
+        )
+    if not can_resume(view.context):
+        raise HTTPException(
+            status_code=409, detail="Every planned question has been answered"
+        )
+    if view.resume_count >= deps.settings.max_interview_resumes:
+        raise HTTPException(
+            status_code=409, detail="This interview has been resumed too many times"
+        )
+    count = await deps.repo.begin_resume(session_id)
+    return ResumeResponse(
+        session_id=session_id,
+        room=resume_room_name(session_id, count),
+        resume_count=count,
+    )
+
+
+@router.get(
+    "/api/session/{session_id}/resume-state",
+    response_model=ResumeState,
+    dependencies=[Depends(require_internal_secret)],
+)
+async def get_resume_state(session_id: str) -> ResumeState:
+    deps = build_deps()
+    ctx = await deps.repo.load_context(session_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail="Unknown session_id")
+    return ResumeState(
+        context=ctx, transcript=await deps.repo.load_transcript(session_id)
+    )

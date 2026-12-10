@@ -71,6 +71,7 @@ class SessionGuard:
         interval_sec: float = 2.0,
         time_fn: Callable[[], float] | None = None,
         wrap_up_line: str | None = None,
+        turn_offset: int = 0,
     ) -> None:
         self._session = session
         self._ud = userdata
@@ -82,6 +83,9 @@ class SessionGuard:
         self._task: asyncio.Task[None] | None = None
         self._started_at: float = 0.0
         self.tripped: bool = False
+        # Turns are capped per leg: a resumed interview starts with the earlier
+        # legs' transcript loaded (``turn_offset`` turns), already paid for.
+        self._base_turns = int(turn_offset)
 
     def start(self) -> None:
         """Launch the guard as a detached background task (idempotent)."""
@@ -101,7 +105,7 @@ class SessionGuard:
         """Return a human reason if a ceiling is hit, else ``None``."""
         if elapsed >= self._max_duration:
             return f"max duration {self._max_duration:.0f}s reached"
-        turns = len(self._ud.transcript)
+        turns = len(self._ud.transcript) - self._base_turns
         if turns >= self._max_turns:
             return f"max turns {self._max_turns} reached"
         return None

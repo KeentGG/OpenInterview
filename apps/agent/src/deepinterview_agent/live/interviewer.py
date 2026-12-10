@@ -99,6 +99,18 @@ class Interviewer(Agent):
             _localized(q.text, primary) if q is not None else "(no further questions)"
         )
         first_name = (ud.ctx.candidate.name or "there").split()[0]
+        if ud.resumed:
+            # A resumed leg: the earlier conversation is already in chat_ctx, so
+            # skip the intro and carry on from the next unanswered question.
+            self.session.generate_reply(
+                instructions=(
+                    f"The interview is resuming after a break; speak in {primary}. "
+                    f"Say one short line to {first_name} like \"Let's pick up where "
+                    "we left off\" (no re-introduction), then ask this question and "
+                    f"stop: {question_line}. Do not call any tools yet."
+                )
+            )
+            return
         self.session.generate_reply(
             instructions=(
                 f"Open the interview now, speaking in {primary}. Warmly greet the "

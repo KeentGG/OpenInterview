@@ -108,4 +108,26 @@ describe("createInterviewToken explicit agent dispatch (issue #67)", () => {
       mode: "socratic",
     });
   });
+
+  it("dispatches a resumed leg in a fresh room with the real session id", async () => {
+    snapshot();
+    setLiveKitEnv();
+
+    const { token } = await createInterviewToken({
+      room: "sess_abc-r1",
+      identity: "user-1",
+      dispatchMetadata: { session_id: "sess_abc", resume: true },
+    });
+
+    const payload = decodePayload(token);
+    const roomConfig = payload.roomConfig as {
+      agents: { agentName: string; metadata: string }[];
+    };
+    expect(roomConfig.agents[0]?.agentName).toBe("deepinterview-interviewer");
+    expect(JSON.parse(roomConfig.agents[0]?.metadata ?? "{}")).toEqual({
+      session_id: "sess_abc",
+      resume: true,
+    });
+    expect((payload.video as { room: string }).room).toBe("sess_abc-r1");
+  });
 });

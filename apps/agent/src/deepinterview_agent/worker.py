@@ -18,6 +18,8 @@ scoring are deferred to a shutdown callback so they never block a turn.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from livekit.agents import (
     AgentSession,
     JobContext,
@@ -32,14 +34,14 @@ from .core.deps import build_deps
 from .core.logging import get_logger
 from .core.observability import init_observability
 from .core.tracing import add_event, start_trace
-from .live import state
+from .live import resume, state
 from .live.director import Director
 from .live.flusher import TranscriptFlusher
 from .live.guard import SessionGuard
 from .live.guard import wrap_up_line as guard_wrap_up_line
 from .live.interviewer import Interviewer
 from .live.state import InterviewUserdata
-from .shared_models import InterviewContext, RoomMetadata, ScoreRequest
+from .shared_models import InterviewContext, ScoreRequest
 
 log = get_logger(__name__)
 
@@ -91,7 +93,11 @@ def wire_audio_path_logging(ctx: JobContext, session) -> None:
 
 
 def wire_transcript_capture(
-    session, userdata: InterviewUserdata, *, tag_questions: bool = True
+    session,
+    userdata: InterviewUserdata,
+    *,
+    tag_questions: bool = True,
+    on_turn: Callable[[], None] | None = None,
 ) -> None:
     """Capture every committed conversation turn into the flat transcript log.
 
@@ -106,6 +112,9 @@ def wire_transcript_capture(
     ``tag_questions=False`` skips the per-turn question-id tag for sessions
     that reuse an interview context but are not answering its plan (the study
     coach) — otherwise coach chat would carry stale interview question ids.
+
+    ``on_turn`` runs after each captured turn (the interview passes the
+    flusher's ``notify`` so every turn is checkpointed off the turn path).
     """
 
     @session.on("conversation_item_added")
@@ -123,6 +132,8 @@ def wire_transcript_capture(
                 state.add_turn(userdata, role, text)
             else:
                 userdata.transcript.append({"role": role, "text": text})
+            if on_turn is not None:
+                on_turn()
 
 
 # --- component factories -----------------------------------------------------
@@ -644,28 +655,23 @@ def _internal_headers(settings) -> dict[str, str]:
     return {"X-Internal-Secret": secret} if secret else {}
 
 
-def _session_id_from_room(ctx: JobContext) -> str:
-    """Derive the session id for this job.
+def _dispatch_from_job(ctx: JobContext) -> resume.Dispatch:
+    """Resolve which session this job serves, and whether it is a resumed leg.
 
-    Resolution order (first hit wins):
-      1. explicit-dispatch job metadata JSON ``{"session_id": ...}`` — what the
-         web token's ``roomConfig.agents[0].metadata`` carries (issue #67 fix);
-      2. room metadata JSON (legacy path);
-      3. room name (the interview page pins room = session id).
+    First hit wins (see :func:`resume.parse_dispatch`): explicit-dispatch job
+    metadata ``{"session_id", "resume"?}`` — what the web token's
+    ``roomConfig.agents[0].metadata`` carries (issue #67 fix) — then room
+    metadata JSON (legacy), then the room name. A resumed leg runs in room
+    ``<session_id>-r<n>``, so the room name is never trusted as the id first.
     """
     job_metadata = getattr(getattr(ctx, "job", None), "metadata", None)
-    if job_metadata:
-        try:
-            return RoomMetadata.model_validate_json(job_metadata).session_id
-        except Exception as exc:  # noqa: BLE001 - tolerate malformed metadata
-            log.warning("worker: bad job metadata, trying room metadata (%s)", exc)
-    metadata = getattr(ctx.room, "metadata", None)
-    if metadata:
-        try:
-            return RoomMetadata.model_validate_json(metadata).session_id
-        except Exception as exc:  # noqa: BLE001 - tolerate malformed metadata
-            log.warning("worker: bad room metadata, using room name (%s)", exc)
-    return ctx.room.name
+    room_metadata = getattr(ctx.room, "metadata", None)
+    return resume.parse_dispatch(job_metadata, room_metadata, ctx.room.name)
+
+
+def _session_id_from_room(ctx: JobContext) -> str:
+    """The session id for this job (see :func:`_dispatch_from_job`)."""
+    return _dispatch_from_job(ctx).session_id
 
 
 async def _load_context_via_api(session_id: str, settings) -> InterviewContext | None:
@@ -724,6 +730,49 @@ async def _load_context_with_retry(session_id: str, settings, *, timeout_sec: fl
         await asyncio.sleep(2.0)
 
 
+async def _load_resume_state(
+    session_id: str, settings, repo
+) -> tuple[InterviewContext, list[dict]] | None:
+    """Saved context (cursor + answers) and transcript for a resumed leg.
+
+    Read through the API process first (with no Supabase it holds the only
+    copy), then the shared store directly.
+    """
+    import httpx
+
+    url = f"{_api_base(settings)}/api/session/{session_id}/resume-state"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=_internal_headers(settings))
+        if resp.status_code == 200:
+            body = resp.json()
+            return (
+                InterviewContext.model_validate(body["context"]),
+                list(body.get("transcript") or []),
+            )
+        log.error("worker: GET %s -> %s", url, resp.status_code)
+    except Exception:
+        log.exception("worker: failed to reach %s", url)
+    try:
+        ctx = await repo.load_context(session_id)
+        if ctx is not None:
+            return ctx, await repo.load_transcript(session_id)
+    except Exception:
+        log.exception("worker: repo resume-state read failed for %s", session_id)
+    return None
+
+
+def _resume_chat_ctx(transcript: list[dict]):
+    """Chat history for a resumed leg: the recent saved turns, so the model
+    knows what was already asked and answered."""
+    from livekit.agents import ChatContext
+
+    chat = ChatContext.empty()
+    for role, text in resume.history_turns(transcript):
+        chat.add_message(role=role, content=text)
+    return chat
+
+
 # --- entrypoint --------------------------------------------------------------
 
 
@@ -737,17 +786,36 @@ async def entrypoint(ctx: JobContext) -> None:
     _require_live_providers(settings)
 
     await ctx.connect()
-    session_id = _session_id_from_room(ctx)
+    dispatch = _dispatch_from_job(ctx)
+    session_id = dispatch.session_id
 
-    # The room is joinable while prep is still running — wait for the plan
-    # instead of aborting on the first "not ready yet" (which strands the
-    # candidate on "Connecting your interviewer…", issue #67).
-    interview_ctx = await _load_context_with_retry(session_id, settings)
-    if interview_ctx is None:
-        log.error("worker: no InterviewContext for session %s; aborting", session_id)
-        return
+    saved_transcript: list[dict] = []
+    if dispatch.resume:
+        # A resumed leg continues an ended interview: its plan, cursor, answers
+        # and transcript are already saved.
+        loaded = await _load_resume_state(session_id, settings, deps.repo)
+        if loaded is None:
+            log.error("worker: no resume state for session %s; aborting", session_id)
+            return
+        interview_ctx, saved_transcript = loaded
+    else:
+        # The room is joinable while prep is still running — wait for the plan
+        # instead of aborting on the first "not ready yet" (which strands the
+        # candidate on "Connecting your interviewer…", issue #67).
+        interview_ctx = await _load_context_with_retry(session_id, settings)
+        if interview_ctx is None:
+            log.error("worker: no InterviewContext for session %s; aborting", session_id)
+            return
 
     userdata = InterviewUserdata(ctx=interview_ctx, session_id=session_id)
+    if dispatch.resume:
+        resume.restore(userdata, saved_transcript)
+        log.info(
+            "worker: resuming session %s at question %d with %d saved turns",
+            session_id,
+            userdata.ctx.cursor,
+            len(saved_transcript),
+        )
 
     # Route STT/TTS by the interview's primary language so a non-English session
     # (e.g. Vietnamese) is both understood and spoken — not just prompted for.
@@ -763,6 +831,7 @@ async def entrypoint(ctx: JobContext) -> None:
         metadata={
             "language": lang_mode.primary,
             "questions": len(interview_ctx.plan.questions),
+            "resume": dispatch.resume,
         },
     )
     _live_trace.__enter__()
@@ -786,11 +855,6 @@ async def entrypoint(ctx: JobContext) -> None:
         turn_handling=build_turn_handling(lang_mode.primary),
     )
 
-    # Persisted transcript = real committed turns (STT + agent speech), not
-    # whatever the LLM chose to pass to save_answer.
-    wire_transcript_capture(session, userdata)
-    wire_audio_path_logging(ctx, session)
-
     director = Director(
         userdata, enable_adaptive=settings.enable_adaptive_difficulty
     )
@@ -805,6 +869,7 @@ async def entrypoint(ctx: JobContext) -> None:
         max_duration_sec=settings.max_interview_duration_sec,
         max_turns=settings.max_interview_turns,
         wrap_up_line=guard_wrap_up_line(lang_mode.primary),
+        turn_offset=len(saved_transcript),
     )
 
     # Cost discipline (Golden Rule #5): collect per-session STT/LLM/TTS usage so
@@ -871,6 +936,12 @@ async def entrypoint(ctx: JobContext) -> None:
         _flush_checkpoint,
         interval_sec=settings.transcript_flush_interval_sec,
     )
+
+    # Persisted transcript = real committed turns (STT + agent speech), not
+    # whatever the LLM chose to pass to save_answer. Each turn also wakes the
+    # flusher, so the saved transcript + cursor stay current for a resume.
+    wire_transcript_capture(session, userdata, on_turn=flusher.notify)
+    wire_audio_path_logging(ctx, session)
 
     async def _persist_via_repo(has_answers: bool) -> bool:
         """Direct-store fallback (correct when both processes share Supabase)."""
@@ -982,8 +1053,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     room_options = build_room_options(settings)
     start_kwargs = {"room_options": room_options} if room_options is not None else {}
+    agent_kwargs = (
+        {"chat_ctx": _resume_chat_ctx(saved_transcript)} if dispatch.resume else {}
+    )
     await session.start(
-        agent=Interviewer(userdata),
+        agent=Interviewer(userdata, **agent_kwargs),
         room=ctx.room,
         **start_kwargs,
     )
