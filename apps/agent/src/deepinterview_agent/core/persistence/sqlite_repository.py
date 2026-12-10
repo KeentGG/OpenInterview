@@ -137,6 +137,17 @@ class SqliteRepository(MemoryRepository):
     async def add_warnings(self, session_id: str, warnings: list[str]) -> None:
         await self._mutate(session_id, lambda: super(SqliteRepository, self).add_warnings(session_id, warnings))
 
+    async def begin_resume(self, session_id: str) -> int:
+        # Rows written before resume existed have no resume_count key; the
+        # _SessionRow default (0) covers them, so no migration is needed.
+        count: list[int] = []
+
+        async def op() -> None:
+            count.append(await super(SqliteRepository, self).begin_resume(session_id))
+
+        await self._mutate(session_id, op)
+        return count[0]
+
     async def list_sessions(self, limit: int = 50) -> list[dict]:
         return [
             _summary(row, created_at=c, updated_at=u)
