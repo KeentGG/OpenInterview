@@ -222,6 +222,10 @@ class Settings(BaseSettings):
     # override can later be threaded in via RoomMetadata.
     max_interview_duration_sec: int = 1200  # 20 min wall-clock hard stop
     max_interview_turns: int = 80  # transcript turns hard stop
+    # The caps above are per leg; this bounds how many extra legs one interview
+    # can add by resuming. 3 is a judgement call (worst case 4 x 20 min), not a
+    # measured limit.
+    max_interview_resumes: int = 3
 
     # --- live: durability -----------------------------------------------------
     # All persistence normally happens in the worker's shutdown callback. Two

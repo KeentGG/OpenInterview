@@ -52,10 +52,11 @@ pytest.importorskip("livekit.agents")
 from deepinterview_agent import worker
 from deepinterview_agent.api.session import LiveResultRequest
 from deepinterview_agent.core.deps import build_deps
-from deepinterview_agent.live import state
+from deepinterview_agent.live import resume, state
 from deepinterview_agent.live.state import InterviewUserdata
 from deepinterview_agent.prep import run_prep
 from deepinterview_agent.shared_models import (
+    AnswerRecord,
     InterviewContext,
     LanguageMode,
     PrepRequest,
@@ -380,6 +381,10 @@ def _drive_entrypoint(
     live_result_ok: bool = True,
     fail_save_context: bool = False,
     fail_trace_close: bool = False,
+    job_metadata: str | None = None,
+    room_name: str | None = None,
+    resume_state: tuple[Any, list[dict]] | None = None,
+    ctx_override: InterviewContext | None = None,
 ) -> SimpleNamespace:
     """Run the real ``worker.entrypoint`` offline and capture its shutdown closure.
 
@@ -388,7 +393,7 @@ def _drive_entrypoint(
     run the REAL closure code. Returns the registered shutdown callback, the
     live userdata, and the http/repo recorders.
     """
-    interview_ctx = _build_context()
+    interview_ctx = ctx_override or _build_context()
     session_id = interview_ctx.session_id
 
     rec_http = _RecordingHttpx(live_result_ok=live_result_ok)
@@ -399,22 +404,30 @@ def _drive_entrypoint(
         assert sid == session_id
         return interview_ctx
 
+    async def _fake_resume_state(sid: str, settings: Any, repo: Any) -> Any:
+        assert sid == session_id
+        return resume_state
+
     sessions: list[FakeAgentSession] = []
 
     class _FakeSession(FakeAgentSession):
         def __init__(self, **kwargs: Any) -> None:
             super().__init__()
             self.kwargs = kwargs
+            self.start_kwargs: dict[str, Any] = {}
             sessions.append(self)
 
         async def start(self, *args: Any, **kwargs: Any) -> None:
-            return None
+            self.start_kwargs = kwargs
 
     monkeypatch.setattr(worker, "_load_context_via_api", _fake_load)
+    monkeypatch.setattr(worker, "_load_resume_state", _fake_resume_state)
     monkeypatch.setattr(worker, "build_deps", lambda settings=None: deps)
     monkeypatch.setattr(worker, "AgentSession", _FakeSession)
     monkeypatch.setattr(
-        worker, "Interviewer", lambda userdata: SimpleNamespace(userdata=userdata)
+        worker,
+        "Interviewer",
+        lambda userdata, **kw: SimpleNamespace(userdata=userdata, kwargs=kw),
     )
     monkeypatch.setattr(worker, "Director", _FakeLifecycle)
     monkeypatch.setattr(worker, "SessionGuard", _FakeLifecycle)
@@ -436,7 +449,8 @@ def _drive_entrypoint(
 
         monkeypatch.setattr(worker, "start_trace", lambda *a, **k: _FailingTrace())
 
-    job_ctx = _FakeJobContext(_FakeRoom(session_id))
+    job_ctx = _FakeJobContext(_FakeRoom(room_name or session_id))
+    job_ctx.job = SimpleNamespace(metadata=job_metadata)
     asyncio.run(worker.entrypoint(job_ctx))
 
     assert len(job_ctx.shutdown_callbacks) == 1, (
@@ -452,6 +466,8 @@ def _drive_entrypoint(
         http=rec_http,
         repo=rec_repo,
         session_id=session_id,
+        agent=sessions[0].start_kwargs.get("agent"),
+        session=sessions[0],
     )
 
 
@@ -977,3 +993,85 @@ def test_build_turn_handling_sets_thinking_pause_endpointing() -> None:
     handling = worker.build_turn_handling("vi")
     assert handling["interruption"] == {"min_words": 3}
     assert handling["endpointing"] == {"min_delay": 1.0, "max_delay": 6.0}
+
+
+# --- resume (explicit dispatch with resume: true) ------------------------------
+
+
+def test_wire_transcript_capture_calls_on_turn_per_committed_turn() -> None:
+    ud = _userdata_two_sections()
+    session = FakeAgentSession()
+    calls: list[int] = []
+    worker.wire_transcript_capture(session, ud, on_turn=lambda: calls.append(len(ud.transcript)))
+
+    session.emit("conversation_item_added", _item_event("user", "an answer"))
+    session.emit("conversation_item_added", _item_event("user", ""))  # not a turn
+    session.emit("conversation_item_added", _item_event("assistant", "next one"))
+
+    assert calls == [1, 2]
+
+
+def test_dispatch_from_job_resolves_session_from_metadata_not_room() -> None:
+    ctx = _job_ctx(
+        "sess_room-r2", job_metadata='{"session_id": "sess_room", "resume": true}'
+    )
+    assert worker._dispatch_from_job(ctx) == resume.Dispatch("sess_room", True)
+    assert worker._session_id_from_room(ctx) == "sess_room"
+
+
+def test_entrypoint_resume_restores_transcript_cursor_and_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resumed leg loads the saved state (never prep polling), starts at the
+    next unanswered question, hands the agent the earlier turns, and keeps
+    appending to the same session's transcript and answers."""
+    saved_ctx = _build_context()
+    sid = saved_ctx.session_id
+    first = saved_ctx.plan.questions[0]
+    saved_ctx.plan.questions = [
+        first.model_copy(update={"id": f"q{i}"}) for i in range(3)
+    ]
+    saved_ctx.answers = [
+        AnswerRecord(question_id="q0", transcript=_SPOKEN, started_at="", ended_at="")
+    ]
+    saved_ctx.cursor = 0  # ended right after q0 was answered
+    saved_transcript = [
+        {"role": "assistant", "text": "Tell me about an incident.", "question_id": "q0"},
+        {"role": "user", "text": _SPOKEN, "question_id": "q0"},
+    ]
+
+    async def _no_prep_poll(*a: Any, **k: Any) -> Any:
+        raise AssertionError("a resumed leg must not poll for a fresh prep context")
+
+    monkeypatch.setattr(worker, "_load_context_with_retry", _no_prep_poll)
+    drive = _drive_entrypoint(
+        monkeypatch,
+        job_metadata=json.dumps({"session_id": sid, "resume": True}),
+        room_name=f"{sid}-r1",
+        resume_state=(saved_ctx, saved_transcript),
+        ctx_override=saved_ctx,
+    )
+    ud = drive.userdata
+
+    assert ud.session_id == sid
+    assert ud.resumed is True
+    assert ud.ctx.cursor == 1
+    assert ud.transcript == saved_transcript
+    chat = drive.agent.kwargs["chat_ctx"]
+    assert [(m.role, m.text_content) for m in chat.items] == [
+        ("assistant", "Tell me about an incident."),
+        ("user", _SPOKEN),
+    ]
+
+    # A new turn in this leg is tagged with the resumed question and appended.
+    drive.session.emit("conversation_item_added", _item_event("user", "leg two words"))
+    assert ud.transcript[-1]["question_id"] == "q1"
+    assert len(ud.transcript) == 3
+
+    asyncio.run(drive.shutdown())
+    payload = next(
+        body for url, body in drive.http.posts
+        if url.endswith(f"/api/session/{sid}/live-result")
+    )
+    assert len(payload["transcript"]) == 3
+    assert payload["context"]["answers"][0]["question_id"] == "q0"

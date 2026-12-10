@@ -52,3 +52,6 @@ class SessionView(BaseModel):
     # "complete"). Surfaced here so the web report can read it through the agent
     # API — no Supabase/RLS/auth on the read path (OSS runs without sign-in).
     scorecard: ScoreCard | None = None
+    # Times this interview was resumed after ending (0 = never). While a resumed
+    # leg is live (status "ready", count n) the web joins room ``<id>-r<n>``.
+    resume_count: int = 0

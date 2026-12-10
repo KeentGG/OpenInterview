@@ -111,3 +111,16 @@ def test_wrap_up_is_best_effort_when_session_raises() -> None:
     # Should complete without propagating the session's exceptions.
     asyncio.run(_drive(guard))
     assert guard.tripped
+
+
+def test_turn_cap_counts_only_this_legs_turns() -> None:
+    """A resumed leg starts with earlier legs' turns loaded; they must not
+    count against this leg's cap (or a turn-capped interview could never
+    resume)."""
+    ud = _ud(turns=5)
+    guard = SessionGuard(
+        _FakeSession(), ud, max_duration_sec=10_000, max_turns=5, turn_offset=5
+    )
+    assert guard._limit_reached(0.0) is None
+    ud.transcript = ud.transcript + [{"role": "user", "text": "y"}] * 5
+    assert guard._limit_reached(0.0) is not None

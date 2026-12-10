@@ -56,6 +56,9 @@ class InterviewUserdata:
     ctx: InterviewContext
     session_id: str
     transcript: list[dict] = field(default_factory=list)
+    # True when this leg continues an ended interview (see live/resume.py):
+    # the opener says "let's pick up where we left off" instead of the intro.
+    resumed: bool = False
 
 
 def current_question(ud: InterviewUserdata) -> PlannedQuestion | None:

@@ -22,6 +22,8 @@ import { StrengthsGaps } from "@/components/report/strengths-gaps";
 import { ModelAnswers } from "@/components/report/model-answers";
 import { ScoringPoll } from "@/components/report/scoring-poll";
 import { RememberSession } from "@/components/session/recent-sessions";
+import { ResumeInterviewButton } from "@/components/report/resume-interview-button";
+import { canResume } from "@/lib/resume";
 import {
   TranscriptSection,
   type TranscriptTurn,
@@ -43,9 +45,18 @@ export const dynamic = "force-dynamic";
  *             voice worker writes a terminal status, so a session whose worker
  *             never joined would spin forever. See issue #67.
  * - `error`   session errored (scoring failed — retriable) → honest notice.
+ * - `resumed` an ended interview was reopened: its next leg is live (or just
+ *             finished and is being scored together with the earlier one).
  */
 type ReportState =
-  "ready" | "sample" | "empty" | "scoring" | "preparing" | "waiting" | "error";
+  | "ready"
+  | "sample"
+  | "empty"
+  | "scoring"
+  | "preparing"
+  | "waiting"
+  | "error"
+  | "resumed";
 
 interface Loaded {
   state: ReportState;
@@ -60,6 +71,8 @@ interface Loaded {
   context: InterviewContext | null;
   company: string | null;
   role: string | null;
+  /** The interview ended with unanswered questions left: offer to resume. */
+  resumable: boolean;
 }
 
 /**
@@ -77,6 +90,7 @@ async function load(id: string): Promise<Loaded> {
     context: null,
     company: SAMPLE_INTERVIEW.company,
     role: SAMPLE_INTERVIEW.role,
+    resumable: false,
   };
 
   try {
@@ -95,6 +109,7 @@ async function load(id: string): Promise<Loaded> {
       context: view.context,
       company: view.context?.job.company_name ?? null,
       role: view.context?.job.title ?? null,
+      resumable: canResume(view),
     };
     const answers = view.context?.answers.length ?? 0;
     const hasScores = (view.scorecard?.competency_scores?.length ?? 0) > 0;
@@ -111,6 +126,12 @@ async function load(id: string): Promise<Loaded> {
     // interview — retriable, so the error copy invites a re-run.
     if (view.status === "error" || view.status === "rejected") {
       return { ...base, state: "error", scorecard: SAMPLE_SCORECARD };
+    }
+    // Reopened for another leg: the old card was dropped and both legs are
+    // scored together when this one ends. Not "waiting" (answers exist) and
+    // not an endless "scoring" spinner while the candidate is still talking.
+    if (view.status === "ready" && view.resume_count > 0) {
+      return { ...base, state: "resumed", scorecard: SAMPLE_SCORECARD };
     }
     // A persisted card ALWAYS renders — the agent deliberately writes degraded
     // (numbers-only / narrative-less) cards, and a `complete` session is
@@ -256,6 +277,40 @@ export default async function ReportPage({
     );
   }
 
+  // Reopened interview: the resumed leg is live, or it just ended and both
+  // legs are being scored. Offer the way back in, and refresh meanwhile.
+  if (loaded.state === "resumed") {
+    return (
+      <StatusShell>
+        <Card className="max-w-md text-center">
+          <CardContent className="flex flex-col items-center gap-4 py-10">
+            <h1 className="font-serif text-2xl text-ink">
+              Interview resumed
+            </h1>
+            <p className="max-w-sm text-sm leading-relaxed text-muted">
+              You picked this interview back up. If you’re still in it, rejoin
+              below. If you just finished, your report is being rebuilt from
+              both parts — this page updates when it’s ready.
+            </p>
+            <div className="flex flex-wrap justify-center gap-3">
+              <Link
+                href={`/interview/${encodeURIComponent(id)}`}
+                className={buttonClasses()}
+              >
+                Rejoin interview
+              </Link>
+            </div>
+            <ScoringPoll
+              intervalMs={5000}
+              stopAfterMs={30 * 60 * 1000}
+              stalledMessage="Still no report. If you finished the interview, check that the voice worker and the agent API are running, then reload."
+            />
+          </CardContent>
+        </Card>
+      </StatusShell>
+    );
+  }
+
   // Prepped, but no interview ever ran. This is the state a session sits in
   // when the voice worker never joined the room — the worker is a separate
   // process (`docker compose --profile live up`), and nothing else writes a
@@ -328,7 +383,13 @@ export default async function ReportPage({
               Give it another go — answer out loud and we’ll build your report.
             </p>
             <div className="flex flex-wrap justify-center gap-3">
-              <Link href="/setup" className={buttonClasses()}>
+              {loaded.resumable && <ResumeInterviewButton sessionId={id} />}
+              <Link
+                href="/setup"
+                className={buttonClasses({
+                  variant: loaded.resumable ? "out" : "ink",
+                })}
+              >
                 Practice again
               </Link>
               <Link href="/" className={buttonClasses({ variant: "out" })}>
@@ -367,6 +428,9 @@ export default async function ReportPage({
               <Link href="/setup" className={buttonClasses({ variant: "out" })}>
                 Practice again
               </Link>
+              {loaded.resumable && (
+                <ResumeInterviewButton sessionId={id} variant="out" />
+              )}
             </div>
           </CardContent>
         </Card>
@@ -405,6 +469,18 @@ export default async function ReportPage({
           {scorecard.summary}
         </p>
       </div>
+
+      {/* Ended early with questions left: offer to carry on. Resuming rebuilds
+          this report from both parts. */}
+      {loaded.state === "ready" && loaded.resumable && (
+        <div className="mt-6 flex flex-col items-start gap-3 rounded-[10px] border border-line bg-panel px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-[13.5px] leading-relaxed text-ink-soft">
+            This interview ended before every question was asked. Pick up
+            where you left off — your report will cover both parts.
+          </p>
+          <ResumeInterviewButton sessionId={id} />
+        </div>
+      )}
 
       {/* Partial (degraded) card: the agent persisted it without the full
           narrative — show what's there, with an honest notice. */}

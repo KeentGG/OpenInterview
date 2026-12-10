@@ -55,6 +55,10 @@ class SessionRepository(Protocol):
 
     async def get_session_view(self, session_id: str) -> SessionView | None: ...
 
+    async def load_transcript(self, session_id: str) -> list[dict]: ...
+
+    async def begin_resume(self, session_id: str) -> int: ...
+
 
 @dataclass
 class _SessionRow:
@@ -74,6 +78,8 @@ class _SessionRow:
     # so a post-interview coach session can never overwrite the interview record.
     coach_transcript: list[dict] | None = None
     answers: list[dict] = field(default_factory=list)
+    # How many times this interview was resumed; leg n joins room <id>-r<n>.
+    resume_count: int = 0
     progress: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -157,6 +163,7 @@ class MemoryRepository:
             prep_warnings=list(row.warnings),
             context=context,
             scorecard=scorecard,
+            resume_count=row.resume_count,
         )
 
     async def get_session_inputs(self, session_id: str) -> dict[str, Any] | None:
@@ -170,6 +177,19 @@ class MemoryRepository:
             "company": row.company or "",
             "language_mode": row.language_mode or {"primary": "en", "mixed": False},
         }
+
+    async def load_transcript(self, session_id: str) -> list[dict]:
+        row = self._rows.get(session_id)
+        return list(row.transcript or []) if row else []
+
+    async def begin_resume(self, session_id: str) -> int:
+        row = self._require(session_id)
+        row.resume_count += 1
+        # Reopen for the live-result write path and drop the stale card: the
+        # resumed leg ends with a fresh scoring of both legs together.
+        row.status = "ready"
+        row.scorecard = None
+        return row.resume_count
 
     # --- test / inspection helpers (not part of the protocol) ----------------
     def get_status(self, session_id: str) -> str | None:
@@ -294,7 +314,7 @@ class SupabaseRepository:
         def _build() -> Any:
             return (
                 self._table()
-                .select("id,status,progress,prep_warnings,context,scorecard")
+                .select("id,status,progress,prep_warnings,context,scorecard,resume_count")
                 .eq("id", session_id)
                 .limit(1)
                 .execute()
@@ -316,7 +336,31 @@ class SupabaseRepository:
             prep_warnings=list(row.get("prep_warnings") or []),
             context=context,
             scorecard=scorecard,
+            resume_count=int(row.get("resume_count") or 0),
         )
+
+    async def load_transcript(self, session_id: str) -> list[dict]:
+        def _build() -> Any:
+            return self._table().select("transcript").eq("id", session_id).limit(1).execute()
+
+        resp = await self._exec(_build)
+        rows = getattr(resp, "data", None) or []
+        return list(rows[0].get("transcript") or []) if rows else []
+
+    async def begin_resume(self, session_id: str) -> int:
+        # Requires the resume_count column (migration 0007).
+        def _build() -> Any:
+            return self._table().select("resume_count").eq("id", session_id).limit(1).execute()
+
+        resp = await self._exec(_build)
+        rows = getattr(resp, "data", None) or []
+        if not rows:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        count = int(rows[0].get("resume_count") or 0) + 1
+        await self._update(
+            session_id, {"resume_count": count, "status": "ready", "scorecard": None}
+        )
+        return count
 
     async def _update(self, session_id: str, values: dict[str, Any]) -> None:
         await self._exec(lambda: self._table().update(values).eq("id", session_id).execute())

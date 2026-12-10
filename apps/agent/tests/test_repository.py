@@ -321,7 +321,7 @@ def test_supabase_get_session_view_selects_migration_columns_and_maps_row() -> N
 
     # Pin the select column list against what the migrations actually create.
     select_cols = [cols for op, cols, row_id in fake.log if op == "select" and row_id == sid][-1]
-    assert select_cols == "id,status,progress,prep_warnings,context,scorecard"
+    assert select_cols == "id,status,progress,prep_warnings,context,scorecard,resume_count"
     migration_files = sorted(_MIGRATIONS_DIR.glob("*.sql"))
     assert migration_files, f"no migrations found under {_MIGRATIONS_DIR}"
     migrations_sql = "".join(p.read_text() for p in migration_files)
@@ -330,3 +330,21 @@ def test_supabase_get_session_view_selects_migration_columns_and_maps_row() -> N
 
     # Unknown ids map to None (the API turns this into a 404, not a 500).
     assert _run(repo.get_session_view("sess_missing")) is None
+
+
+def test_supabase_resume_reopens_row_and_reads_transcript() -> None:
+    """A resume bumps ``resume_count`` (migration 0007), reopens the row and
+    drops the stale card; the worker reads the saved transcript back."""
+    repo, fake = _supabase_repo()
+    sid = _run(repo.create_session(_prep_request()))
+    _run(repo.save_scorecard(sid, build_mock(ScoreCard)))
+    _run(repo.update_status(sid, "complete"))
+    turns = [{"role": "user", "text": "hello", "question_id": "q1"}]
+    _run(repo.save_transcript(sid, turns))
+
+    assert _run(repo.begin_resume(sid)) == 1
+    assert _run(repo.begin_resume(sid)) == 2
+    row = fake.rows[sid]
+    assert (row["status"], row["scorecard"], row["resume_count"]) == ("ready", None, 2)
+    assert _run(repo.load_transcript(sid)) == turns
+    assert _run(repo.load_transcript("sess_missing")) == []
